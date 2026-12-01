@@ -1,0 +1,8 @@
+[package]
+name = "galatea"
+version = "0.1.0"
+edition = "2021"
+description = "Simulation core of Galatea, an original open-world game set on Neptune VI"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
