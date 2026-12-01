@@ -21,7 +21,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
           rustup default stable
-      - name: Test the simulation core (debug: overflow checks on)
+      - name: Test the simulation core (debug build, overflow checks on)
         run: cargo test --locked
       - name: Test the simulation core (release)
         run: cargo test --release --locked
