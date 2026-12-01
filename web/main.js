@@ -919,6 +919,8 @@ async function main() {
     get ready() { return ready; },
     get gpuErrors() { return gpuErrors; },
     save: writeSave,
+    // freeze the simulation (rendering continues at a low rate) so tests can drive it frame by frame
+    freeze: (v) => { paused = !!v; },
     capture: () => new Promise((resolve, reject) => {
       captureRequest?.reject(new Error('superseded by a newer capture'));
       captureRequest = { resolve, reject };

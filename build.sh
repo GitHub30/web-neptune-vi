@@ -8,6 +8,8 @@ rm -rf dist
 mkdir -p dist
 cp web/index.html web/style.css web/main.js web/shaders.js dist/
 cp target/wasm32-unknown-unknown/release/galatea.wasm dist/galatea.wasm
+# screenshots used by the README and articles
+cp -r web/img dist/img
 # Cache-busting: the page, scripts and wasm share one binary contract, so they must be fetched as a set.
 v=$(cat dist/main.js dist/shaders.js dist/style.css dist/galatea.wasm | sha256sum | cut -c1-12)
 sed -i "s|src=\"main.js\"|src=\"main.js?v=$v\"|; s|href=\"style.css\"|href=\"style.css?v=$v\"|" dist/index.html
