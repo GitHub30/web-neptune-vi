@@ -21,7 +21,7 @@ const STR = {
   ja: {
     subtitle: 'NEPTUNE VI — 海王星第6衛星',
     lead: '海王星が空の四分の一を覆う小さな氷の月。ローバーを駆って中継塔を再起動し、結晶を集め、前哨基地をつないでいこう。',
-    loading: '読み込み中…', start: 'クリックして開始', resume: 'クリックして再開', reset: '最初からやり直す',
+    loading: '読み込み中…', start: 'クリックして開始', resume: 'クリックして再開', startTouch: 'タップして開始', resumeTouch: 'タップして再開', lockFailed: 'マウスをロックできませんでした。もう一度クリックしてください。', reset: '最初からやり直す',
     resetConfirm: 'セーブデータを消して最初から始めますか？',
     credit: 'Rust → WebAssembly + WebGPU',
     terrain: (a, b) => `地形を生成中… ${a}/${b}`,
@@ -46,7 +46,7 @@ const STR = {
   en: {
     subtitle: 'NEPTUNE VI — THE SIXTH MOON',
     lead: 'A small icy moon where Neptune fills a quarter of the sky. Drive your rover, bring relay towers back online, gather crystals and link the outposts.',
-    loading: 'Loading…', start: 'Click to start', resume: 'Click to resume', reset: 'Start over',
+    loading: 'Loading…', start: 'Click to start', resume: 'Click to resume', startTouch: 'Tap to start', resumeTouch: 'Tap to resume', lockFailed: 'Could not capture the mouse. Click again.', reset: 'Start over',
     resetConfirm: 'Erase your save and start over?',
     credit: 'Rust → WebAssembly + WebGPU',
     terrain: (a, b) => `Generating terrain… ${a}/${b}`,
@@ -104,7 +104,7 @@ function parseSeed() {
   return n <= 0xffffffff ? n >>> 0 : DEFAULT_SEED;
 }
 const seed = parseSeed();
-const SAVE_KEY = `galatea-save-v1-${seed}`;
+const SAVE_KEY = `galatea-save-v2-${seed}`;
 
 function storageGet(key) {
   try { return localStorage.getItem(key); } catch { return null; }
@@ -137,6 +137,7 @@ async function main() {
   device.lost.then((info) => {
     // This code never calls device.destroy(), so any loss (whatever reason is reported) is fatal.
     alive = false;
+    try { if (started) writeSave(); } catch { /* best effort */ }
     console.error('WebGPU device lost:', info.reason, info.message);
     fail(T.lost);
   });
@@ -169,7 +170,6 @@ async function main() {
     }
   }
   function writeSave() {
-    if (!alive) return;
     const words = wasm.save_write();
     const bytes = new Uint8Array(mem(), wasm.save_ptr(), words * 4);
     let bin = '';
@@ -273,6 +273,7 @@ async function main() {
     primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
     depthStencil: { format: DEPTH, depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.5 },
   });
+  device.pushErrorScope('validation');
   const terrainPipe = scene(terrainMod, terrainVL, 'terrain');
   const instPipe = scene(instMod, meshVL, 'instances');
   const skyPipe = device.createRenderPipeline({
@@ -285,14 +286,22 @@ async function main() {
   });
   const terrainShadowPipe = depthOnly('vsTerrain', shadowTerrainVL, 'terrain shadow');
   const instShadowPipe = depthOnly('vsInstance', shadowMeshVL, 'instance shadow');
+  const setupError = await device.popErrorScope();
+  if (setupError) throw new Error(setupError.message);
 
   // ---- render targets
   let colorTex = null, depthTex = null, colorView = null, depthView = null;
-  function resize() {
+  function targetSize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const max = device.limits.maxTextureDimension2D;
-    const w = Math.max(1, Math.min(max, Math.round(canvas.clientWidth * dpr)));
-    const h = Math.max(1, Math.min(max, Math.round(canvas.clientHeight * dpr)));
+    return [Math.max(1, Math.min(max, Math.round(canvas.clientWidth * dpr))), Math.max(1, Math.min(max, Math.round(canvas.clientHeight * dpr)))];
+  }
+  function needsResize() {
+    const [w, h] = targetSize();
+    return canvas.width !== w || canvas.height !== h;
+  }
+  function resize() {
+    const [w, h] = targetSize();
     if (colorTex && canvas.width === w && canvas.height === h) return;
     canvas.width = w;
     canvas.height = h;
@@ -313,14 +322,15 @@ async function main() {
   const stick = { x: 0, y: 0, jump: false, boost: false };
   let started = false;
   const locked = () => document.pointerLockElement === canvas;
-  const running = () => started && !document.hidden && (locked() || touchMode || autoplay);
+  let paused = false;
+  const running = () => started && !paused && !document.hidden && (locked() || touchMode || autoplay);
   const GAME_KEYS = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'ShiftLeft', 'ShiftRight', 'KeyE', 'KeyF', 'KeyR', 'KeyL']);
 
   addEventListener('keydown', (e) => {
     if (!running() || e.ctrlKey || e.metaKey || e.altKey) return;
     if (GAME_KEYS.has(e.code)) e.preventDefault();
-    if (e.repeat) return;
     keys.add(e.code);
+    if (e.repeat) return;
     if (e.code === 'KeyE') edge.interact = true;
     if (e.code === 'KeyF') edge.upgrade = true;
     if (e.code === 'KeyR') edge.recall = true;
@@ -382,7 +392,15 @@ async function main() {
     };
     hold($('tJump'), (v) => (stick.jump = v));
     hold($('tBoost'), (v) => (stick.boost = v));
-    $('tUse').addEventListener('pointerdown', (e) => { e.preventDefault(); edge.interact = true; });
+    const tap = (id, fn) => $(id).addEventListener('pointerdown', (e) => { e.preventDefault(); fn(); });
+    tap('tUse', () => (edge.interact = true));
+    tap('tUpgrade', () => (edge.upgrade = true));
+    tap('tRecall', () => (edge.recall = true));
+    tap('tLight', () => (edge.light = true));
+    tap('tPause', () => pause());
+    document.body.classList.add('touch');
+    $('start').textContent = T.startTouch;
+    $('keys').hidden = true;
   }
 
   // gamepad: left stick move, right stick look, A jump/brake, B boost, X use, Y upgrade, LB recall, RB lights
@@ -567,7 +585,7 @@ async function main() {
       c.arc(half + dx, half + dz, r, 0, Math.PI * 2);
       c.fill();
     };
-    const n = Math.min(20, h[HUD.NSITES] | 0);
+    const n = Math.min(24, h[HUD.NSITES] | 0);
     for (let i = 0; i < n; i++) {
       const o = HUD.SITES + i * 4;
       const kind = h[o + 2], state = h[o + 3];
@@ -641,8 +659,10 @@ async function main() {
       lastMsgSeq = h[HUD.MSG_SEQ];
     }
     set('fade', el.fade.style, 'opacity', h[HUD.FADE].toFixed(2));
+    // the terrain image covers more than is shown, so it only needs redrawing after real travel
     mapAge += dt;
-    if (mapAge > 0.35 || Math.hypot(h[HUD.X] - mapCenter[0], h[HUD.Z] - mapCenter[1]) > MAP_RANGE - MAP_VIEW) {
+    const travelled = Math.hypot(h[HUD.X] - mapCenter[0], h[HUD.Z] - mapCenter[1]);
+    if (mapAge > 1e8 || (mapAge > 0.5 && travelled > 30) || travelled > MAP_RANGE - MAP_VIEW) {
       mapAge = 0;
       refreshMap(h[HUD.X], h[HUD.Z]);
     }
@@ -661,24 +681,37 @@ async function main() {
       audio?.ac.resume?.();
     }
     started = true;
+    paused = false;
     if (!touchMode && !autoplay) {
       // older browsers return undefined instead of a promise
-      try { canvas.requestPointerLock()?.catch?.(() => {}); } catch { /* user can click again */ }
+      try { canvas.requestPointerLock()?.catch?.(() => lockFailed()); } catch { lockFailed(); }
     }
     if (touchMode || autoplay) showOverlay(false);
     canvas.focus({ preventScroll: true });
   }
+  function pause() {
+    paused = true;
+    keys.clear();
+    el.start.textContent = touchMode ? T.resumeTouch : T.resume;
+    showOverlay(true);
+    el.start.focus({ preventScroll: true });
+    audio?.ac.suspend?.();
+    if (started) writeSave();
+  }
+  function lockFailed() {
+    if (locked()) return;
+    el.status.textContent = T.lockFailed;
+  }
   el.start.addEventListener('click', begin);
   canvas.addEventListener('click', () => { if (started && !running()) begin(); });
+  document.addEventListener('pointerlockerror', lockFailed);
   document.addEventListener('pointerlockchange', () => {
     if (touchMode || autoplay) return;
-    keys.clear();
-    if (locked()) showOverlay(false);
-    else {
-      el.start.textContent = T.resume;
-      showOverlay(true);
-      writeSave();
-    }
+    if (locked()) {
+      keys.clear();
+      el.status.textContent = T.ready;
+      showOverlay(false);
+    } else pause();
   });
   $('reset').addEventListener('click', () => {
     if (!confirm(T.resetConfirm)) return;
@@ -688,7 +721,13 @@ async function main() {
   });
   let resetting = false;
   const saveNow = () => { if (!resetting && started) writeSave(); };
-  document.addEventListener('visibilitychange', () => { if (document.hidden) { keys.clear(); saveNow(); } });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      keys.clear();
+      audio?.ac.suspend?.();
+      saveNow();
+    } else if (running()) audio?.ac.resume?.();
+  });
   addEventListener('pagehide', saveNow);
 
   // ---------------------------------------------------------------- frame capture (tests, screenshots)
@@ -728,6 +767,7 @@ async function main() {
 
   // ---------------------------------------------------------------- frame loop
   let lastTime = performance.now();
+  let idleFrames = 0;
   let saveTimer = 0, fpsTimer = 0, fpsFrames = 0, frames = 0, ready = false;
 
   function frame(now) {
@@ -737,6 +777,8 @@ async function main() {
     lastTime = now;
     const active = running() && ready;
     const dt = active ? rawDt : 0;
+    // while paused there is nothing new to show: redraw only occasionally (and after a resize)
+    if (ready && !active && !captureRequest && ++idleFrames % 12 !== 0 && !needsResize()) return;
     resize();
 
     // ---- inputs
@@ -845,6 +887,7 @@ async function main() {
         el.status.textContent = T.ready;
         el.start.disabled = false;
         el.progress.hidden = true;
+        if (!el.overlay.hidden) el.start.focus({ preventScroll: true });
         if (autoplay) begin();
       }
     }
@@ -876,7 +919,10 @@ async function main() {
     get ready() { return ready; },
     get gpuErrors() { return gpuErrors; },
     save: writeSave,
-    capture: () => new Promise((resolve, reject) => { captureRequest = { resolve, reject }; }),
+    capture: () => new Promise((resolve, reject) => {
+      captureRequest?.reject(new Error('superseded by a newer capture'));
+      captureRequest = { resolve, reject };
+    }),
   };
 }
 

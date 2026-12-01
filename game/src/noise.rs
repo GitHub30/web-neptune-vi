@@ -2,9 +2,13 @@
 use crate::math::TAU;
 
 pub fn hash(x: i32, z: i32, s: u32) -> u32 {
-    let mut h = (x as u32).wrapping_mul(0x85EB_CA6B)
-        ^ (z as u32).wrapping_mul(0xC2B2_AE35)
-        ^ s.wrapping_mul(0x27D4_EB2F);
+    // Mix the three inputs one after another. XOR-ing independent products is not enough:
+    // negating x and z together would then cancel out for odd coordinates (mirror worlds).
+    let mut h = (x as u32).wrapping_mul(0x85EB_CA6B);
+    h = (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D);
+    h ^= (z as u32).wrapping_mul(0xC2B2_AE35);
+    h = (h ^ (h >> 13)).wrapping_mul(0x297A_2D39);
+    h ^= s.wrapping_mul(0x27D4_EB2F);
     h ^= h >> 15;
     h = h.wrapping_mul(0x2C1B_3C6D);
     h ^= h >> 12;

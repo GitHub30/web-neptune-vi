@@ -68,11 +68,12 @@ pub const WRECK_CRYSTALS: usize = 6;
 /// World positions and ids of the crystals strewn around a wreck.
 pub fn wreck_crystals(site: &Site, seed: u32) -> [(V3, u32); WRECK_CRYSTALS] {
     let mut out = [(V3::ZERO, 0u32); WRECK_CRYSTALS];
-    let base = hash(site.cx, site.cz, seed ^ 0x5173) & 0x7FFF_FF00;
+    // ids come from the cell coordinates, so no two wrecks share them: high bit clear
+    // (chunk crystals have it set), low byte 1..=6 so never zero
+    let base = (((site.cx + 128) as u32 & 0xFF) << 16) | (((site.cz + 128) as u32 & 0xFF) << 8);
     for (i, o) in out.iter_mut().enumerate() {
-        let a = i as f32 / WRECK_CRYSTALS as f32 * TAU + rnd(site.cx, site.cz, seed + i as u32) * 0.7;
-        let r = 9.0 + rnd(site.cx, site.cz, seed + 50 + i as u32) * 9.0;
-        // ids: high bit clear (chunk crystals have it set), low byte 1..=6 so never zero
+        let a = i as f32 / WRECK_CRYSTALS as f32 * TAU + rnd(site.cx, site.cz, seed.wrapping_add(i as u32)) * 0.7;
+        let r = 9.0 + rnd(site.cx, site.cz, seed.wrapping_add(50 + i as u32)) * 9.0;
         *o = (site.local(a.cos() * r, 0.0, a.sin() * r), base | (i as u32 + 1));
     }
     out

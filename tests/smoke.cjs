@@ -82,7 +82,8 @@ const server = http.createServer((req, res) => {
   await page.waitForTimeout(500);
   const reloaded = await page.evaluate(() => window.__galatea.hud());
   const drift = Math.hypot(reloaded[15] - walked[15], reloaded[16] - walked[16]);
-  if (!(drift < 8)) problems.push(`save was not restored (drift ${drift.toFixed(1)} m)`);
+  if (!(moved > 3)) problems.push(`walked too little (${moved.toFixed(2)} m) for the save check to mean anything`);
+  if (!(drift < Math.min(1.5, moved * 0.3))) problems.push(`save was not restored (drift ${drift.toFixed(1)} m of ${moved.toFixed(1)} m walked)`);
 
   const info = await page.evaluate(() => ({ frames: window.__galatea.frames, gpuErrors: window.__galatea.gpuErrors, hud: window.__galatea.hud().slice(0, 24) }));
   if (info.gpuErrors) problems.push(`${info.gpuErrors} WebGPU validation errors`);

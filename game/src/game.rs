@@ -11,9 +11,12 @@ pub const IN_LEN: usize = 16;
 pub const UNI_LEN: usize = 80;
 pub const HUD_LEN: usize = 128;
 pub const HUD_SITES: usize = 32;
-pub const HUD_MAX_SITES: usize = 20;
-/// Cap on remembered crystal / relay ids (oldest are forgotten first).
+pub const HUD_MAX_SITES: usize = 24;
+/// Remembered crystal ids. When full the oldest is forgotten, i.e. that crystal regrows.
 pub const MAX_IDS: usize = 4096;
+/// Activated relays. Larger than the number of relays that fit inside the world limit,
+/// so a relay is never forgotten and can never pay out twice.
+pub const MAX_RELAYS: usize = 16384;
 pub const DAY_LEN: f32 = 600.0;
 pub const MAX_UPGRADE: u32 = 5;
 pub const CRYSTAL_VALUE: u32 = 25;
@@ -83,7 +86,7 @@ pub struct Game {
     look_idle: f32,
     pub time: f32,
     pub tod: f32,
-    acc: f32,
+    prev_keys: [bool; 4],
     pub credits: u32,
     pub crystals: u32,
     pub upgrade: u32,
@@ -117,11 +120,14 @@ pub struct Game {
     pub save_buf: Vec<u32>,
 }
 
-fn push_id(v: &mut Vec<u32>, id: u32) {
+fn push_id(v: &mut Vec<u32>, id: u32, cap: usize, evict: bool) {
     if v.contains(&id) {
         return;
     }
-    if v.len() >= MAX_IDS {
+    if v.len() >= cap {
+        if !evict {
+            return;
+        }
         v.remove(0);
     }
     v.push(id);
@@ -162,7 +168,7 @@ impl Game {
             look_idle: 0.0,
             time: 0.0,
             tod: 0.07,
-            acc: 0.0,
+            prev_keys: [false; 4],
             credits: 0,
             crystals: 0,
             upgrade: 0,
@@ -210,10 +216,38 @@ impl Game {
         }
         self.cam_target = self.focus() + v3(0.0, 1.7, 0.0);
         self.cam_pos = self.cam_target - self.look_dir() * self.cam_dist;
-        self.acc = 0.0;
+        self.prev_keys = [false; 4];
         self.dead = 0.0;
         self.objective = None;
         self.objective_retry = 0.0;
+    }
+
+    /// Clears per-session timers and latches (used when a save is applied).
+    pub fn reset_transients(&mut self) {
+        self.recall_cd = 0.0;
+        self.edge_cd = 0.0;
+        self.o2_warned = false;
+        self.look_idle = 0.0;
+        self.prev_keys = [false; 4];
+    }
+
+    /// A point near `around` where a body of `radius` overlaps no collider, preferring
+    /// heading `yaw` and the shortest distance. Falls back to the preferred point.
+    fn free_spot(&self, around: V3, yaw: f32, radius: f32, dists: &[f32]) -> V3 {
+        const TURNS: [f32; 8] = [0.0, 0.785, -0.785, 1.571, -1.571, 2.356, -2.356, PI];
+        for &d in dists {
+            for t in TURNS {
+                let p = around + fwd(yaw + t) * d;
+                let clear = self.colliders.iter().all(|c| {
+                    let rr = c.r + radius;
+                    (p.x - c.x) * (p.x - c.x) + (p.z - c.z) * (p.z - c.z) >= rr * rr
+                });
+                if clear {
+                    return p;
+                }
+            }
+        }
+        around + fwd(yaw) * dists[0]
     }
 
     pub fn focus(&self) -> V3 {
@@ -249,6 +283,15 @@ impl Game {
         let inp = self.input;
         let live = dt > 0.0 && self.dead <= 0.0;
         let pressed = |i: usize| inp[i] > 0.5;
+        // one-shot actions fire on the rising edge, even if the host keeps the key held
+        let mut hit = [false; 4];
+        for (k, slot) in [IN_INTERACT, IN_UPGRADE, IN_RECALL, IN_LIGHT].into_iter().enumerate() {
+            let down = pressed(slot);
+            hit[k] = down && !self.prev_keys[k];
+            if dt > 0.0 {
+                self.prev_keys[k] = down;
+            }
+        }
         self.sound = 0;
         self.time = (self.time + dt) % 36_000.0;
         self.tod = (self.tod + dt / DAY_LEN).fract();
@@ -271,8 +314,9 @@ impl Game {
         self.near_sites.clear();
         let focus = self.focus();
         let home = self.world.site_at(focus.x, focus.z);
-        for dz in -1..=1 {
-            for dx in -1..=1 {
+        // 5x5 cells: tall structures must already exist when they come over the horizon
+        for dz in -2..=2 {
+            for dx in -2..=2 {
                 let s = self.world.site(home.cx + dx, home.cz + dz);
                 if s.kind != SiteKind::None {
                     self.near_sites.push(s);
@@ -287,7 +331,7 @@ impl Game {
                 activated: self.relays.contains(&s.id()),
                 collected: &self.collected,
                 seed: self.world.seed,
-                inst: d < 950.0,
+                inst: d < 1000.0,
                 col: d < 150.0,
             };
             build_site(&mut self.batches, &mut self.colliders, &s, &ctx);
@@ -318,21 +362,20 @@ impl Game {
             cam_yaw: self.cam_yaw,
             jet_drain: 0.2 / self.cap_scale(),
         };
-        self.acc += dt;
-        let mut steps = 0;
-        while self.acc >= STEP && steps < 16 {
-            self.acc -= STEP;
-            steps += 1;
-            self.step_once(&ctl);
-        }
-        if steps == 16 {
-            self.acc = 0.0;
+        // Split the frame into equal slices of at most STEP. Every frame advances by exactly
+        // its own dt, so motion stays smooth at any refresh rate (no accumulator beat).
+        if dt > 0.0 {
+            let n = (dt / STEP).ceil().clamp(1.0, 16.0);
+            let h = dt / n;
+            for _ in 0..n as u32 {
+                self.step_once(&ctl, h);
+            }
         }
         self.enforce_world_edge();
 
         if live {
-            self.interact(pressed(IN_INTERACT), pressed(IN_UPGRADE), pressed(IN_RECALL));
-            if pressed(IN_LIGHT) {
+            self.interact(hit[0], hit[1], hit[2]);
+            if hit[3] {
                 self.headlight = !self.headlight;
             }
             self.pickups();
@@ -374,12 +417,12 @@ impl Game {
         }
     }
 
-    fn step_once(&mut self, ctl: &Ctl) {
+    fn step_once(&mut self, ctl: &Ctl, h: f32) {
         let top = self.rover_speed();
         let mut thud = false;
         if self.mode == Mode::Foot {
             let mut fuel = self.fuel;
-            thud |= player_step(&self.world, &self.cols_foot, &mut self.player, ctl, STEP, &mut fuel);
+            thud |= player_step(&self.world, &self.cols_foot, &mut self.player, ctl, h, &mut fuel);
             self.fuel = fuel;
             if self.player.jet {
                 self.sound |= SND_JET;
@@ -399,7 +442,7 @@ impl Game {
             if !driven && r.grounded && r.vel.len() < 0.01 {
                 continue;
             }
-            let hard = rover_step(&self.world, &self.colliders, r, &c, STEP, top);
+            let hard = rover_step(&self.world, &self.colliders, r, &c, h, top);
             if !r.pos.is_finite() || !r.vel.is_finite() {
                 // never let a bad number poison the save or the renderer
                 *r = Rover::parked(r.site_id, self.respawn + v3(5.0, 0.0, 0.0), 0.0);
@@ -445,7 +488,8 @@ impl Game {
                 self.prompt = 4;
                 if use_key {
                     let r = self.rovers[i];
-                    let mut p = r.pos + right(r.yaw) * 2.9;
+                    // never step out into a wall: try right, left, behind, ahead, then further out
+                    let mut p = self.free_spot(r.pos, r.yaw + PI * 0.5, 0.45, &[2.9, 4.5, 7.0]);
                     p.y = self.world.height(p.x, p.z).max(r.pos.y);
                     self.player.pos = p;
                     self.player.vel = v3(r.vel.x, 0.0, r.vel.z) * 0.5;
@@ -491,7 +535,7 @@ impl Game {
                             2 => self.use_terminal(),
                             3 => {
                                 let id = self.near_sites[idx].id();
-                                push_id(&mut self.relays, id);
+                                push_id(&mut self.relays, id, MAX_RELAYS, false);
                                 self.credits = self.credits.saturating_add(RELAY_REWARD);
                                 self.objective = None;
                                 self.objective_retry = 0.0;
@@ -509,7 +553,8 @@ impl Game {
                     if self.recall_cd > 0.0 {
                         self.say(MSG_RECALL_WAIT, self.recall_cd.ceil());
                     } else {
-                        let mut p = pp + right(self.cam_yaw) * 4.5;
+                        // never drop the rover inside a building or boulder
+                        let mut p = self.free_spot(pp, self.cam_yaw + PI * 0.5, 2.0, &[4.5, 7.5, 11.0, 16.0, 24.0]);
                         p.y = self.world.height(p.x, p.z);
                         self.rovers[0] = Rover::parked(0, p, self.cam_yaw);
                         self.recall_cd = 30.0;
@@ -579,7 +624,7 @@ impl Game {
             }
         }
         for id in found {
-            push_id(&mut self.collected, id);
+            push_id(&mut self.collected, id, MAX_IDS, true);
             self.crystals = self.crystals.saturating_add(1);
             self.sound |= SND_PICKUP;
             self.say(MSG_CRYSTAL, self.crystals as f32);
@@ -638,11 +683,12 @@ impl Game {
 
     fn update_objective(&mut self, dt: f32) {
         if let Some(o) = self.objective {
-            if !self.relays.contains(&o.id()) {
-                return;
+            if self.relays.contains(&o.id()) {
+                self.objective = None;
+                self.objective_retry = 0.0;
             }
-            self.objective = None;
         }
+        // rescan periodically so the goal follows the player across the map
         self.objective_retry -= dt;
         if self.objective_retry > 0.0 {
             return;
@@ -668,7 +714,11 @@ impl Game {
                 }
             }
         }
-        self.objective = best.map(|b| b.1);
+        self.objective = match (self.objective, best) {
+            // hysteresis: only switch to a clearly nearer relay
+            (Some(cur), Some((d, s))) if s.id() != cur.id() && d > 0.75 * dist_xz(cur.pos(), p) => Some(cur),
+            (_, b) => b.map(|b| b.1),
+        };
     }
 
     fn update_camera(&mut self, dt: f32) {
@@ -839,7 +889,8 @@ impl Game {
                 flags |= 1 << 17;
             }
             self.draw_list.push(i as u32 | flags);
-            if flags & (1 << 16) == 0 || d2 > 460.0 * 460.0 {
+            // shadow casters must stay even when their chunk leaves the screen
+            if flags == 0 || d2 > 460.0 * 460.0 {
                 continue;
             }
             for p in &s.props {

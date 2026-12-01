@@ -191,7 +191,7 @@ fn stars(d: vec3f) -> f32 {
   if (h < 0.93) { return 0.0; }
   let off = vec3f(hash31(c + 7.1), hash31(c + 13.7), hash31(c + 29.3)) - 0.5;
   let r = length(fract(p) - 0.5 - off * 0.5);
-  return smoothstep(0.16, 0.0, r) * (h - 0.93) * 14.0;
+  return (1.0 - smoothstep(0.0, 0.16, r)) * (h - 0.93) * 14.0;
 }
 @fragment fn fs(i: VOut) -> @location(0) vec4f {
   let dir = normalize(g.camFwd.xyz + i.ndc.x * g.camRight.xyz + i.ndc.y * g.camUp.xyz);
@@ -216,7 +216,7 @@ fn stars(d: vec3f) -> f32 {
     let nrm = normalize(u * q.x + v * q.y - nd * z);
     let lam = max(dot(nrm, sun), 0.0);
     let band = sin(q.y * 21.0 + sin(q.x * 3.0 + q.y * 9.0) * 0.6) * 0.5 + 0.5;
-    let storm = smoothstep(0.045, 0.0, distance(q, vec2f(-0.28, -0.33)));
+    let storm = 1.0 - smoothstep(0.0, 0.045, distance(q, vec2f(-0.28, -0.33)));
     var col = mix(vec3f(0.10, 0.25, 0.75), vec3f(0.22, 0.48, 0.95), band);
     col = mix(col, vec3f(0.04, 0.10, 0.38), storm * 0.7);
     col *= (0.25 + 0.75 * pow(z, 0.45));
@@ -226,9 +226,9 @@ fn stars(d: vec3f) -> f32 {
     let lim = exp(-(rr - 1.0) * 26.0);
     c += vec3f(0.10, 0.28, 0.75) * lim * (0.25 + 0.75 * max(dot(normalize(u * q.x + v * q.y), sun) * 0.5 + 0.5, 0.0)) * 0.55;
     let ax = abs(q.x);
-    let ring = (smoothstep(1.18, 1.30, ax) * smoothstep(2.9, 1.9, ax) * 0.35
-              + smoothstep(2.05, 2.08, ax) * smoothstep(2.22, 2.16, ax) * 0.5)
-              * smoothstep(0.006, 0.001, abs(q.y - q.x * 0.035));
+    let ring = (smoothstep(1.18, 1.30, ax) * (1.0 - smoothstep(1.9, 2.9, ax)) * 0.35
+              + smoothstep(2.05, 2.08, ax) * (1.0 - smoothstep(2.16, 2.22, ax)) * 0.5)
+              * (1.0 - smoothstep(0.001, 0.006, abs(q.y - q.x * 0.035)));
     c += vec3f(0.55, 0.62, 0.8) * ring * 0.3;
   }
 

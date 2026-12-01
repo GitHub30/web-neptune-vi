@@ -33,6 +33,10 @@
   <button id="tJump" type="button">▲</button>
   <button id="tUse" type="button">E</button>
   <button id="tBoost" type="button">»</button>
+  <button id="tUpgrade" type="button" class="small">F</button>
+  <button id="tRecall" type="button" class="small">R</button>
+  <button id="tLight" type="button" class="small">L</button>
+  <button id="tPause" type="button" class="small">Ⅱ</button>
 </div>
 
 <div id="overlay">
@@ -41,13 +45,15 @@
     <p class="sub" data-t="subtitle"></p>
     <p class="lead" data-t="lead"></p>
     <div id="progress"><i></i></div>
-    <p id="status" data-t="loading"></p>
+    <p id="status" data-t="loading">Loading… / 読み込み中…</p>
+    <noscript><p class="lead">JavaScript と WebGPU が必要です。 / JavaScript and WebGPU are required.</p></noscript>
     <button id="start" type="button" disabled data-t="start"></button>
     <table id="keys"></table>
     <p class="foot"><button id="reset" type="button" class="link" data-t="reset"></button> · <span data-t="credit"></span></p>
   </div>
 </div>
 <div id="fade"></div>
-<script type="module" src="main.js"></script>
+<script type="module" src="main.js" onerror="var s=document.getElementById('status');s.className='error';s.textContent='Failed to load the game script. / ゲームの読み込みに失敗しました。'"></script>
+<script nomodule>document.getElementById('status').textContent='This browser is too old to run the game. / このブラウザでは動作しません。';</script>
 </body>
 </html>

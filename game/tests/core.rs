@@ -330,12 +330,198 @@ fn corrupt_saves_are_rejected_without_side_effects() {
 #[test]
 fn id_lists_are_capped() {
     let mut g = Game::new(SEED);
-    g.collected = (0..MAX_IDS as u32).collect();
-    g.relays = (0..MAX_IDS as u32).collect();
+    g.collected = (1..=MAX_IDS as u32).collect();
+    g.relays = (1..=MAX_RELAYS as u32).collect();
     let n = g.save();
     assert_eq!(n, MAX_WORDS);
     let blob = g.save_buf.clone();
     let mut h = Game::new(SEED);
     h.save_buf = blob;
+    assert!(h.load(n));    assert_eq!((h.collected.len(), h.relays.len()), (MAX_IDS, MAX_RELAYS));
+}
+
+// ---- regressions found by adversarial review
+
+#[test]
+fn hash_has_no_mirror_symmetry() {
+    use galatea::noise::hash;
+    let mut same = 0;
+    let mut n = 0;
+    for s in [0u32, 1, SEED, u32::MAX] {
+        for z in (-101..=101i32).step_by(2) {
+            for x in (-101..=101i32).step_by(2) {
+                n += 1;
+                same += (hash(x, z, s) == hash(-x, -z, s)) as u32;
+            }
+        }
+    }
+    assert!(same < 4, "{same} of {n} odd lattice points hash like their mirror image");
+    let w = World::new(SEED);
+    let (a, b) = (w.site(1, 1), w.site(-1, -1));
+    assert!(a.rot != b.rot || a.kind != b.kind, "sites mirrored through the origin");
+}
+
+#[test]
+fn crystal_ids_are_unique_across_the_world() {
+    let lim = (WORLD_LIMIT / CHUNK) as i32 + 1;
+    let mut seen = std::collections::HashSet::new();
+    for cz in -lim..=lim {
+        for cx in -lim..=lim {
+            let id = chunk_crystal_id(cx, cz);
+            assert!(id & 0x8000_0000 != 0);
+            assert!(seen.insert(id), "chunk crystal id collision at {cx},{cz}");
+        }
+    }
+    let w = World::new(SEED);
+    let cells = (WORLD_LIMIT / SITE_CELL) as i32;
+    for cz in -cells..=cells {
+        for cx in -cells..=cells {
+            let s = w.site(cx, cz);
+            if s.kind == SiteKind::Wreck {
+                for (_, id) in galatea::sites::wreck_crystals(&s, SEED) {
+                    assert!(id != 0 && id & 0x8000_0000 == 0);
+                    assert!(seen.insert(id), "wreck crystal id collision at {cx},{cz}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn physics_ground_is_the_rendered_mesh() {
+    let w = World::new(SEED);
+    let mut c = Chunks::new();
+    c.recenter(2743.0, 1450.0); // a knife ridge the 3 m grid cannot resolve
+    let center = c.center.unwrap();
+    loop {
+        let s = c.gen_next(&w);
+        if s < 0 {
+            break;
+        }
+        let sl = &c.slots[s as usize];
+        if (sl.cx, sl.cz) != center {
+            continue;
+        }
+        let (ox, oz) = (sl.cx as f32 * CHUNK, sl.cz as f32 * CHUNK);
+        let hv = |i: usize, j: usize| f32::from_bits(c.scratch[(j * (CN + 1) + i) * VWORDS + 1]);
+        for k in 0..4000 {
+            let (u, v) = ((k as f32 * 0.6180) % 1.0, (k as f32 * 0.7548) % 1.0);
+            let (fx, fz) = (u * (CN as f32 - 0.001), v * (CN as f32 - 0.001));
+            let (i, j) = (fx as usize, fz as usize);
+            let (lu, lv) = (fx - i as f32, fz - j as f32);
+            let (a, b, cc, d) = (hv(i, j), hv(i + 1, j), hv(i, j + 1), hv(i + 1, j + 1));
+            let mesh = if lu + lv <= 1.0 { a + (b - a) * lu + (cc - a) * lv } else { d + (cc - d) * (1.0 - lu) + (b - d) * (1.0 - lv) };
+            let phys = w.height(ox + fx * CS, oz + fz * CS);
+            assert!((mesh - phys).abs() < 0.02, "physics {phys} vs mesh {mesh} at cell {i},{j}");
+        }
+        return;
+    }
+    panic!("centre chunk was never generated");
+}
+
+#[test]
+fn motion_is_smooth_at_high_refresh_rates() {
+    for hz in [30.0f32, 144.0, 240.0, 1000.0] {
+        let mut g = Game::new(SEED);
+        let mut still = 0;
+        for f in 0..400 {
+            g.input = [0.0; IN_LEN];
+            g.input[IN_ASPECT] = 1.6;
+            g.input[IN_MY] = 1.0;
+            let before = g.player.pos;
+            g.frame(1.0 / hz);
+            if f > 100 && (g.player.pos - before).len() == 0.0 {
+                still += 1;
+            }
+        }
+        assert_eq!(still, 0, "{still} frozen frames at {hz} Hz");
+    }
+}
+
+#[test]
+fn objective_follows_the_player() {
+    let mut g = Game::new(SEED);
+    drive(&mut g, 2, |_, _| {});
+    let first = g.objective.unwrap().id();
+    g.player.pos = v3(15_000.0, 0.0, 9_000.0);
+    drive(&mut g, 400, |_, _| {});
+    let o = g.objective.unwrap();
+    assert_ne!(o.id(), first);
+    assert!(((o.x - 15_000.0).powi(2) + (o.z - 9_000.0).powi(2)).sqrt() < 3_000.0);
+}
+
+#[test]
+fn recall_never_parks_inside_a_building() {
+    let home = World::new(SEED).site(0, 0);
+    for k in 0..16 {
+        let a = k as f32 / 16.0 * TAU;
+        for yaw in [0.0f32, 1.5, 3.0, 4.5] {
+            let mut g = Game::new(SEED);
+            g.player.pos = home.local(a.cos() * 11.0, 0.0, a.sin() * 11.0);
+            g.cam_yaw = yaw;
+            // plain frames: this test does not need terrain chunks streamed in
+            g.input[IN_ASPECT] = 1.6;
+            g.frame(1.0 / 60.0);
+            g.input[IN_RECALL] = 1.0;
+            g.frame(1.0 / 60.0);
+            let r = g.rovers[0].pos;
+            let d = ((r.x - home.x).powi(2) + (r.z - home.z).powi(2)).sqrt();
+            assert!(d >= 9.3 + 2.0 - 1e-3, "rover parked {d} m from the dome centre");
+            assert!((r - g.player.pos).len() < 30.0);
+        }
+    }
+}
+
+#[test]
+fn held_keys_act_once() {
+    let mut g = Game::new(SEED);
+    let home = g.world.site(0, 0);
+    g.player.pos = home.local(galatea::sites::TERMINAL_LOCAL.0, 0.0, galatea::sites::TERMINAL_LOCAL.1);
+    g.credits = 100_000;
+    drive(&mut g, 30, |i, _| i[IN_UPGRADE] = 1.0);
+    assert_eq!(g.upgrade, 1, "a held key must not buy every level");
+    g.player.pos = g.rovers[0].pos + v3(3.0, 0.0, 0.0);
+    drive(&mut g, 30, |i, _| i[IN_INTERACT] = 1.0);
+    assert_eq!(g.mode, Mode::Drive(0), "a held key must not toggle in and out");
+    // paused frames do not swallow or invent presses
+    g.input[IN_INTERACT] = 0.0;
+    g.frame(0.0);
+    g.input[IN_INTERACT] = 1.0;
+    g.frame(0.0);
+    assert_eq!(g.mode, Mode::Drive(0));
+}
+
+#[test]
+fn relays_never_pay_twice_and_loads_are_sanitised() {
+    let mut g = Game::new(SEED);
+    g.relays = (1..=MAX_RELAYS as u32 - 1).collect();
+    drive(&mut g, 2, |_, _| {});
+    let t = g.objective.unwrap();
+    let at = t.local(galatea::sites::CONSOLE_LOCAL.0, 0.4, galatea::sites::CONSOLE_LOCAL.1 + 1.0);
+    g.player.pos = at;
+    drive(&mut g, 3, |i, f| i[IN_INTERACT] = if f == 2 { 1.0 } else { 0.0 });
+    assert_eq!(g.credits, RELAY_REWARD);
+    assert_eq!(g.relays[0], 1, "old relays are never forgotten");
+
+    // a blob claiming a huge altitude, duplicate ids and zero ids
+    let mut g = Game::new(SEED);
+    g.collected = vec![7, 7, 0, 9];
+    g.relays = vec![3, 3];
+    let n = g.save();
+    g.save_buf[7] = 19_000.0f32.to_bits();
+    let blob = g.save_buf.clone();
+    let mut h = Game::new(SEED);
+    h.save_buf = blob;
     assert!(h.load(n));
+    assert_eq!((h.collected.clone(), h.relays.clone()), (vec![7, 9], vec![3]));
+    assert!(h.player.pos.y - h.world.height(h.player.pos.x, h.player.pos.z) <= 30.01);
+}
+
+#[test]
+fn seeds_near_the_integer_limits_work() {
+    for seed in [u32::MAX, u32::MAX - 1, 0, 0x8000_0000] {
+        let mut g = Game::new(seed);
+        drive(&mut g, 3, |i, _| i[IN_MY] = 1.0);
+        assert!(g.player.pos.is_finite());
+    }
 }

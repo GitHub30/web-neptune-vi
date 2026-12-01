@@ -10,6 +10,8 @@ pub const SITE_FLAT_IN: f32 = 36.0;
 pub const SITE_FLAT_OUT: f32 = 80.0;
 /// Hard world boundary (keeps f32 precision comfortable and site ids unique).
 pub const WORLD_LIMIT: f32 = 30_000.0;
+/// Spacing of the render grid (one terrain cell); `chunk::CS` must equal this.
+pub const GRID: f32 = 3.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SiteKind {
@@ -162,7 +164,28 @@ impl World {
         (1.0 - smoothstep(SITE_FLAT_IN, SITE_FLAT_OUT, d), site)
     }
 
+    /// Ground height as drawn and as walked on: the analytic terrain sampled on the render
+    /// grid and interpolated over the same two triangles per cell that the mesh uses, so
+    /// bodies stand exactly on the visible surface.
     pub fn height(&self, x: f32, z: f32) -> f32 {
+        let gx = (x / GRID).floor();
+        let gz = (z / GRID).floor();
+        let u = (x / GRID - gx).clamp(0.0, 1.0);
+        let v = (z / GRID - gz).clamp(0.0, 1.0);
+        let (x0, z0) = (gx * GRID, gz * GRID);
+        let b = self.height_exact(x0 + GRID, z0);
+        let c = self.height_exact(x0, z0 + GRID);
+        if u + v <= 1.0 {
+            let a = self.height_exact(x0, z0);
+            a + (b - a) * u + (c - a) * v
+        } else {
+            let d = self.height_exact(x0 + GRID, z0 + GRID);
+            d + (c - d) * (1.0 - u) + (b - d) * (1.0 - v)
+        }
+    }
+
+    /// Analytic terrain with sites flattened in. The mesh samples this at grid points.
+    pub fn height_exact(&self, x: f32, z: f32) -> f32 {
         let raw = self.raw_height(x, z);
         let (t, site) = self.site_blend(x, z);
         if t <= 0.0 {

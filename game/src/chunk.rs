@@ -7,7 +7,7 @@ use crate::world::*;
 /// Cells per chunk side.
 pub const CN: usize = 32;
 /// Cell size in metres.
-pub const CS: f32 = 3.0;
+pub const CS: f32 = GRID;
 pub const CHUNK: f32 = CN as f32 * CS;
 /// Chunk radius of the loaded window.
 pub const CR: i32 = 7;
@@ -44,7 +44,7 @@ pub struct Chunks {
     pub slots: Vec<Slot>,
     pub scratch: Vec<u32>,
     pub grid_indices: Vec<u32>,
-    pub center: (i32, i32),
+    pub center: Option<(i32, i32)>,
 }
 
 pub fn chunk_of(x: f32, z: f32) -> (i32, i32) {
@@ -109,21 +109,24 @@ impl Chunks {
             slots,
             scratch: vec![0; VERTS * VWORDS],
             grid_indices,
-            center: (i32::MIN, i32::MIN),
+            center: None,
         }
     }
 
     pub fn in_window(&self, cx: i32, cz: i32) -> bool {
-        (cx - self.center.0).abs() <= CR && (cz - self.center.1).abs() <= CR
+        match self.center {
+            Some((ox, oz)) => cx.abs_diff(ox) <= CR as u32 && cz.abs_diff(oz) <= CR as u32,
+            None => false,
+        }
     }
 
     /// Re-target the window. Slots whose coordinate changed are invalidated.
     pub fn recenter(&mut self, x: f32, z: f32) {
         let c = chunk_of(x, z);
-        if c == self.center {
+        if Some(c) == self.center {
             return;
         }
-        self.center = c;
+        self.center = Some(c);
         for dz in -CR..=CR {
             for dx in -CR..=CR {
                 let (cx, cz) = (c.0 + dx, c.1 + dz);
@@ -155,10 +158,12 @@ impl Chunks {
     /// Build the pending chunk nearest to the window centre into `scratch`.
     /// Returns its slot index, or -1 when nothing is pending.
     pub fn gen_next(&mut self, w: &World) -> i32 {
+        let Some(center) = self.center else { return -1 };
         let mut best: Option<(usize, i32)> = None;
         for (i, s) in self.slots.iter().enumerate() {
             if s.valid && !s.ready {
-                let d = (s.cx - self.center.0).pow(2) + (s.cz - self.center.1).pow(2);
+                // valid slots are always inside the window, so these differences are tiny
+                let d = (s.cx - center.0).pow(2) + (s.cz - center.1).pow(2);
                 if best.map_or(true, |b| d < b.1) {
                     best = Some((i, d));
                 }
@@ -174,7 +179,7 @@ impl Chunks {
         let mut hs = [0.0f32; HW * HW];
         for j in 0..HW {
             for i in 0..HW {
-                hs[j * HW + i] = w.height(ox + (i as f32 - 1.0) * CS, oz + (j as f32 - 1.0) * CS);
+                hs[j * HW + i] = w.height_exact(ox + (i as f32 - 1.0) * CS, oz + (j as f32 - 1.0) * CS);
             }
         }
         let (mut ymin, mut ymax) = (f32::MAX, f32::MIN);
@@ -210,6 +215,13 @@ impl Chunks {
     }
 }
 
+/// Unique id of the crystal a chunk may hold: derived from the coordinates (not a hash), so
+/// two chunks inside the world limit can never share one. The high bit keeps these apart
+/// from wreck crystal ids and makes the id non-zero.
+pub fn chunk_crystal_id(cx: i32, cz: i32) -> u32 {
+    0x8000_0000 | (((cx + 1024) as u32 & 0x7FF) << 11) | ((cz + 1024) as u32 & 0x7FF)
+}
+
 /// Deterministic rocks and crystals for one chunk.
 pub fn scatter(w: &World, cx: i32, cz: i32) -> Vec<Prop> {
     let s = w.seed.wrapping_add(500);
@@ -219,21 +231,22 @@ pub fn scatter(w: &World, cx: i32, cz: i32) -> Vec<Prop> {
     let n_rocks = 4 + hash(cx, cz, s) % 7;
     for i in 0..n_rocks {
         let k = s.wrapping_add(10 + i * 7);
+        let kk = |n: u32| k.wrapping_add(n);
         let x = ox + rnd(cx, cz, k) * CHUNK;
-        let z = oz + rnd(cx, cz, k + 1) * CHUNK;
+        let z = oz + rnd(cx, cz, kk(1)) * CHUNK;
         if w.site_blend(x, z).0 > 0.0 {
             continue;
         }
-        let r = rnd(cx, cz, k + 2);
+        let r = rnd(cx, cz, kk(2));
         let sc = 0.35 + r * r * r * 3.4;
-        let g = 0.26 + rnd(cx, cz, k + 3) * 0.2;
+        let g = 0.26 + rnd(cx, cz, kk(3)) * 0.2;
         let y = w.height(x, z);
         let big = sc > 1.1;
         out.push(Prop {
-            mesh: ROCK_A + (hash(cx, cz, k + 4) % 3) as usize,
+            mesh: ROCK_A + (hash(cx, cz, kk(4)) % 3) as usize,
             pos: v3(x, y - sc * 0.2, z),
-            scale: v3(sc, sc * (0.7 + rnd(cx, cz, k + 5) * 0.6), sc),
-            yaw: rnd(cx, cz, k + 6) * TAU,
+            scale: v3(sc, sc * (0.7 + rnd(cx, cz, kk(5)) * 0.6), sc),
+            yaw: rnd(cx, cz, kk(6)) * TAU,
             color: [g, g * 1.03, g * 1.12],
             crystal: 0,
             col_r: if big { sc * 0.82 } else { 0.0 },
@@ -243,18 +256,17 @@ pub fn scatter(w: &World, cx: i32, cz: i32) -> Vec<Prop> {
     if hash(cx, cz, s ^ 0xC0FFEE) % 100 < 40 {
         let k = s.wrapping_add(900);
         let x = ox + rnd(cx, cz, k) * CHUNK;
-        let z = oz + rnd(cx, cz, k + 1) * CHUNK;
+        let z = oz + rnd(cx, cz, k.wrapping_add(1)) * CHUNK;
         if w.site_blend(x, z).0 <= 0.0 {
             let y = w.height(x, z);
-            let hue = rnd(cx, cz, k + 2);
+            let hue = rnd(cx, cz, k.wrapping_add(2));
             out.push(Prop {
                 mesh: CRYSTAL,
                 pos: v3(x, y, z),
                 scale: v3(0.55, 1.7, 0.55),
                 yaw: hue * TAU,
                 color: if hue < 0.5 { [0.25, 0.95, 1.0] } else { [0.85, 0.4, 1.0] },
-                // high bit set: never collides with site-crystal ids, never zero
-                crystal: hash(cx, cz, s ^ 0xBEEF) | 0x8000_0000,
+                crystal: chunk_crystal_id(cx, cz),
                 col_r: 0.0,
                 col_top: 0.0,
             });

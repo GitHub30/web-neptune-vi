@@ -4,6 +4,7 @@ use crate::sites::Collider;
 use crate::world::World;
 
 pub const G: f32 = 3.1;
+/// Longest physics sub-step; frames are split into equal slices no longer than this.
 pub const STEP: f32 = 1.0 / 120.0;
 
 #[derive(Clone, Copy)]

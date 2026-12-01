@@ -6,9 +6,9 @@ use crate::physics::Rover;
 use crate::world::WORLD_LIMIT;
 
 pub const MAGIC: u32 = 0x3654_504E; // "NPT6"
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const HEADER: usize = 22;
-pub const MAX_WORDS: usize = HEADER + 2 * MAX_IDS;
+pub const MAX_WORDS: usize = HEADER + MAX_IDS + MAX_RELAYS;
 
 fn coord(bits: u32, limit: f32) -> Option<f32> {
     let v = f32::from_bits(bits);
@@ -47,7 +47,7 @@ impl Game {
             return false;
         }
         let (nc, nr) = (b[20] as usize, b[21] as usize);
-        if nc > MAX_IDS || nr > MAX_IDS || len != HEADER + nc + nr {
+        if nc > MAX_IDS || nr > MAX_RELAYS || len != HEADER + nc + nr {
             return false;
         }
         let upgrade = b[5];
@@ -64,9 +64,20 @@ impl Game {
         if tod < 0.0 || o2 < 0.0 {
             return false;
         }
-        let collected = b[HEADER..HEADER + nc].to_vec();
-        let relays = b[HEADER + nc..HEADER + nc + nr].to_vec();
-        let credits = b[3];
+        // ids are never zero and never repeat; drop anything else so counters stay honest
+        let clean = |src: &[u32]| {
+            let mut v: Vec<u32> = Vec::with_capacity(src.len());
+            let mut seen = std::collections::HashSet::with_capacity(src.len());
+            for &id in src {
+                if id != 0 && seen.insert(id) {
+                    v.push(id);
+                }
+            }
+            v
+        };
+        let collected = clean(&b[HEADER..HEADER + nc]);
+        let relays = clean(&b[HEADER + nc..HEADER + nc + nr]);
+        let credits = b[3].min(1_000_000_000);
         let crystals = b[4].min(1_000_000);
 
         self.credits = credits;
@@ -75,7 +86,14 @@ impl Game {
         self.collected = collected;
         self.relays = relays;
         self.mode = Mode::Foot;
-        self.player.pos = v3(px, py, pz);
+        // stand on (or just above) the ground whatever height the blob claims
+        let ground = self.world.height(px, pz);
+        self.player.pos = v3(px, py.clamp(ground, ground + 30.0), pz);
+        self.player.air = 0.0;
+        self.player.jet = false;
+        self.fuel = 1.0;
+        self.headlight = false;
+        self.reset_transients();
         self.player.vel = V3::ZERO;
         self.player.yaw = wrap_angle(pyaw);
         self.player.grounded = false;
